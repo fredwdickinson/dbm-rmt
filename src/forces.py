@@ -1,5 +1,5 @@
 import numpy as np
-from numba import njit
+from numba import njit, prange
 
 """ 
 Handles the forces, i.e. all the potentials, the Coulomb interaction, the log repulsion, ... 
@@ -63,18 +63,26 @@ def coulomb_interaction(x):
         return coulomb
     
     elif (x.ndim == 2):
-        M, N = x.shape
-        coulomb = np.zeros((M, N), dtype = np.float64)
-            
-        for m in range(M):
-            for i in range(N):
-                for j in range(N):
-                    if (i != j):
-                        coulomb[m, i] += 1.0/(x[m, i] - x[m, j])
-                        
-        return coulomb
+        return coulomb_interaction_batch(x)
     else:
         raise ValueError("Unsupported particle shape.")
+
+@njit(parallel = True)
+def coulomb_interaction_batch(x):
+    """
+    Batch (M, N) version of coulomb_interaction, parallel.
+    """ 
+
+    M, N = x.shape
+    coulomb = np.zeros((M, N), dtype = np.float64)
+
+    for m in prange(M):
+        for i in range(N):
+            for j in range(N):
+                if (i != j):
+                    coulomb[m, i] += 1.0/(x[m, i] - x[m, j])
+
+    return coulomb
 
 @njit
 def log_repulsion(x):
