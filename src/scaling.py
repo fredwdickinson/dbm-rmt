@@ -94,3 +94,12 @@ def one_step_scaling(method, M, N_range, dt_powers, dt_constants, beta):
             accepts[i, j] = avg_acceptance
 
     return accepts
+
+# ==================================================
+# ==================================================
+# ==================================================
+
+def long_chain_scaling(method, M, N_range, dt_constants, beta):
+    """ 
+    
+    """

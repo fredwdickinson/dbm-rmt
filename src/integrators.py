@@ -124,7 +124,7 @@ Refactored to remove some diagnostic parts.
 """
 
 @njit(parallel = True)
-def implicit_newton_step(x, dt, potential_int, beta, newton_tol = 1e-9):
+def implicit_newton_step(x, dt, potential_int, beta, newton_tol = 1e-9, noise = None):
     """ 
     Performs the implicit step with Newton's method with an exact inverse Hessian solve.
     Not optimised because it does not store Coulomb/Hessian information.
@@ -146,7 +146,9 @@ def implicit_newton_step(x, dt, potential_int, beta, newton_tol = 1e-9):
 
     # Noise, included in the solve.
     noise_scale = np.sqrt(2*dt/(beta*N))
-    noise = np.random.normal(0.0, 1.0, x.shape)
+    if (noise is None):
+        noise = np.random.normal(0.0, 1.0, x.shape)
+
     z = x + noise_scale*noise 
     status = np.zeros(M, dtype = np.int64) # Newton status per realisation, errors raised after the loop.
 
@@ -161,7 +163,7 @@ def implicit_newton_step(x, dt, potential_int, beta, newton_tol = 1e-9):
     return next_x
 
 @njit(parallel = True)
-def imla_newton_step(x, dt, potential_int, beta, newton_tol = 1e-9):
+def imla_newton_step(x, dt, potential_int, beta, newton_tol = 1e-9, noise = None):
     """
     IMLA step, reusing the ILA Newton solver. See the proximal operator equivalence.
     """
@@ -175,7 +177,9 @@ def imla_newton_step(x, dt, potential_int, beta, newton_tol = 1e-9):
 
     # Same noise draw as ILA, target only takes half.
     noise_scale = np.sqrt(2*dt/(beta*N))
-    noise = np.random.normal(0.0, 1.0, x.shape)
+    if (noise is None):
+        noise = np.random.normal(0.0, 1.0, x.shape)
+
     w = x + 0.5*noise_scale*noise # Called z in ILA.
     dt_mid = 0.5*dt 
     status = np.zeros(M, dtype = np.int64) # Newton status per realisation, errors raised after the loop.
@@ -191,8 +195,50 @@ def imla_newton_step(x, dt, potential_int, beta, newton_tol = 1e-9):
     raise_newton_error(status)
     return next_x, z_mid
 
+# ==================================================
+# ==================================================
+# ==================================================
+
+""" 
+MAIMLA code from the dissertation, with added
+    - maimla_log_alpha() function to calculate the Metropolis info.
+    - maimla_proposal_info() function to calculate info for scaling argument.
+"""
+
+@njit
+def maimla_log_alpha(x, y, u, potential_int, beta):
+    """
+    Log acceptance ratio for one MAIMLA proposal. Assumes proposal is ordered
+    (crossings are handled in the step).
+
+    Parameters:
+        x (ndarray): current state, shape (N, ).
+        y (ndarray): proposed state, shape (N, ).
+        u (ndarray): proximal part, the midpoint (x + y)/2, shape (N, ).
+        potential_int (int): maps to the potential, e.g. 0 for quadratic.
+        beta (float): beta.
+    """
+
+    N = x.shape[0]
+
+    # Metropolis logic. V: x, y; log rep: x, y; V': u; Coulomb: u.
+    v_x = evaluate_force(x, potential_int, 0); v_y = evaluate_force(y, potential_int, 0)
+    v_prime_u = evaluate_force(u, potential_int, 1)
+    log_rep_x = log_repulsion(x); log_rep_y = log_repulsion(y)
+    coulomb_u = coulomb_interaction(u)
+    grad_H_u = 1/2*v_prime_u - 1/N*coulomb_u
+
+    sum_H_x = 1/2*np.sum(v_x) - 1/N*log_rep_x
+    sum_H_y = 1/2*np.sum(v_y) - 1/N*log_rep_y
+    log_pi_ratio = -beta*N*(sum_H_y - sum_H_x)
+
+    # See notes for how it cancels as below.
+    log_q_ratio = -beta*N*np.sum((x - y)*grad_H_u)
+
+    return log_pi_ratio + log_q_ratio
+
 @njit(parallel = True)
-def maimla_newton_step(prev_x, dt, potential_int, beta, newton_tol = 1e-9):
+def maimla_newton_step(prev_x, dt, potential_int, beta, newton_tol = 1e-9, noise = None):
     """
     MAIMLA step.
     """
@@ -203,7 +249,7 @@ def maimla_newton_step(prev_x, dt, potential_int, beta, newton_tol = 1e-9):
     next_x = np.copy(prev_x)
 
     # IMLA proposal.
-    proposed_x, z_mid = imla_newton_step(prev_x, dt, potential_int, beta, newton_tol)
+    proposed_x, z_mid = imla_newton_step(prev_x, dt, potential_int, beta, newton_tol, noise)
 
     for m in prange(M):
         x = prev_x[m]; y = proposed_x[m]
@@ -220,21 +266,7 @@ def maimla_newton_step(prev_x, dt, potential_int, beta, newton_tol = 1e-9):
             total_crossing_rejects += 1
             continue 
         
-        # Metropolis logic. No crossing, so find V: x, y; log rep: x, y; V': u; Coulomb: u.
-        v_x = evaluate_force(x, potential_int, 0); v_y = evaluate_force(y, potential_int, 0)
-        v_prime_u = evaluate_force(u, potential_int, 1)
-        log_rep_x = log_repulsion(x); log_rep_y = log_repulsion(y)
-        coulomb_u = coulomb_interaction(u)
-        grad_H_u = 1/2*v_prime_u - 1/N*coulomb_u 
-
-        sum_H_x = 1/2*np.sum(v_x) - 1/N*log_rep_x
-        sum_H_y = 1/2*np.sum(v_y) - 1/N*log_rep_y
-        log_pi_ratio = -beta*N*(sum_H_y - sum_H_x)
-
-        # See notes for how it cancels as below.
-        log_q_ratio = -beta*N*np.sum((x - y)*grad_H_u)
-
-        log_alpha = log_pi_ratio + log_q_ratio 
+        log_alpha = maimla_log_alpha(x, y, u, potential_int, beta)
         alphas[m] = min(1.0, np.exp(log_alpha))
 
         if (np.log(np.random.random()) < log_alpha):
@@ -242,3 +274,41 @@ def maimla_newton_step(prev_x, dt, potential_int, beta, newton_tol = 1e-9):
             total_accepts += 1
     
     return next_x, np.mean(alphas), total_accepts/M, total_crossing_rejects/M
+
+@njit(parallel = True)
+def maimla_proposal_info(x, dt, potential_int, beta, noise, newton_tol = 1e-9):
+    """
+    Returns per-realisation info instead of averages.
+
+    Parameters:
+        x (ndarray): current state, shape (M, N), e.g. an exact sample from the tridiagonal model.
+        dt (float): step size.
+        potential_int (int): maps to the potential, e.g. 0 for quadratic.
+        beta (float): beta.
+        noise (ndarray): standard normal noise, shape (M, N).
+        newton_tol (float): default 1e-9, tolerance for Newton solve.
+    """
+
+    M, N = x.shape
+    delta = np.full(M, np.inf) # -log_alpha, infinity if crossed.
+    crossed = np.zeros(M, dtype = np.bool_) # true/false.
+    alphas = np.zeros(M, dtype = np.float64) # acceptance probability min(1, exp(-Delta).
+    sq_jump = np.zeros(M, dtype = np.float64) # squared jump.
+
+    # IMLA proposal, same as in maimla_newton_step.
+    proposed_x, z_mid = imla_newton_step(x, dt, potential_int, beta, newton_tol, noise)
+
+    for m in prange(M):
+        current = x[m]; y = proposed_x[m]
+        sq_jump[m] = np.sum((y - current)**2)
+
+        # Crossing means rejection, leave delta=inf and alpha=0.
+        if (not check_ordered(y)):
+            crossed[m] = True
+            continue
+
+        log_alpha = maimla_log_alpha(current, y, z_mid[m], potential_int, beta)
+        delta[m] = -log_alpha
+        alphas[m] = min(1.0, np.exp(log_alpha))
+
+    return delta, crossed, alphas, sq_jump
